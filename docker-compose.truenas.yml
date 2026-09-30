@@ -1,3 +1,5 @@
+# Bridge networking: Wake-on-LAN packets cannot reach the LAN from here.
+# Use docker-compose.truenas.host-network.yml if you use Wake-on-LAN.
 services:
   chempboard:
     image: ghcr.io/chempner/chempboard:latest

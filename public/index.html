@@ -698,7 +698,7 @@
       </label>
       <label>
         <span>Port</span>
-        <input id="wake-port" name="port" type="number" min="0" max="65535" required />
+        <input id="wake-port" name="port" type="number" min="1" max="65535" required />
       </label>
       <label>
         <span>Awake check host</span>
@@ -976,8 +976,10 @@
     function renderWake() {
       const wake = state.data.wake || {};
       const devices = wake.devices || [];
+      const deliveryWarning = devices.find(device => device.enabled && device.deliveryWarning)?.deliveryWarning;
       return `
         <div class="page-stack">
+          ${deliveryWarning ? `<div class="notice show">${escapeHtml(deliveryWarning)}</div>` : ''}
           <div class="stats-grid">
             ${statCard('Machines', String(wake.total || 0), `${wake.enabled || 0} enabled`, 'cyan')}
             ${statCard('Disabled', String(wake.disabled || 0), 'Skipped for wake requests', wake.disabled ? 'amber' : 'green')}
@@ -1001,7 +1003,7 @@
               <div><h2>Wake log</h2><p>${(wake.log || []).length} recent entries</p></div>
             </div>
             <div class="table">
-              ${(wake.log || []).slice(0, 80).map(entry => tableRow(entry.deviceName || entry.deviceId, `${entry.ok ? 'Sent' : 'Failed'} by ${entry.displayName || entry.username || '-'}`, wakeLogMeta(entry))).join('') || '<div class="empty-state">No wake requests yet.</div>'}
+              ${(wake.log || []).slice(0, 80).map(entry => tableRow(entry.deviceName || entry.deviceId, `${wakeLogLabel(entry)} by ${entry.displayName || entry.username || '-'}`, wakeLogMeta(entry))).join('') || '<div class="empty-state">No wake requests yet.</div>'}
             </div>
           </section>
         </div>
@@ -1275,7 +1277,8 @@
       return [
         { label: 'Enabled', value: Number(wake.enabled || 0), tone: 'green', showZero: true },
         { label: 'Disabled', value: Number(wake.disabled || 0), tone: 'amber', showZero: true },
-        { label: 'Wake sent', value: log.filter(entry => entry.ok).length, tone: 'blue', showZero: true },
+        { label: 'Wake sent', value: log.filter(entry => entry.ok && !entry.warning).length, tone: 'blue', showZero: true },
+        { label: 'Likely blocked', value: log.filter(entry => entry.ok && entry.warning).length, tone: 'amber', showZero: false },
         { label: 'Wake failed', value: log.filter(entry => !entry.ok).length, tone: 'red', showZero: true },
       ].map(row => ({ ...row, detail: valueCountText(row.value) }));
     }
@@ -1411,7 +1414,7 @@
       const wake = state.data.wake || {};
       return `
         <div class="log-grid">
-          ${logPanel('Wake-on-LAN', (wake.log || []).map(entry => `${formatDate(entry.at)}  ${entry.ok ? 'sent' : 'failed'}  ${entry.deviceName || entry.deviceId || ''}  ${entry.displayName || entry.username || ''}${describeWakeAttempts(entry.attempts) ? '  ' + describeWakeAttempts(entry.attempts) : ''}${describeWakeStatus(entry.status) ? '  ' + describeWakeStatus(entry.status) : ''}${entry.error ? '  ' + entry.error : ''}`))}
+          ${logPanel('Wake-on-LAN', (wake.log || []).map(entry => `${formatDate(entry.at)}  ${wakeLogLabel(entry).toLowerCase()}  ${entry.deviceName || entry.deviceId || ''}  ${entry.displayName || entry.username || ''}${describeWakeAttempts(entry.attempts) ? '  ' + describeWakeAttempts(entry.attempts) : ''}${describeWakeStatus(entry.status) ? '  ' + describeWakeStatus(entry.status) : ''}${entry.error ? '  ' + entry.error : ''}${entry.warning ? '  ' + entry.warning : ''}`))}
           ${(nas.logs || []).map(fileLogPanel).join('') || logPanel('NAS logs', ['No NAS logs visible.'])}
           ${logPanel('Home Assistant logbook', (ha.logbook || []).map(entry => `${formatDate(entry.when)}  ${entry.name || entry.entity_id || ''}  ${entry.message || ''}`))}
           ${logPanel('Home Assistant errors', ha.errorLog || [])}
@@ -1511,7 +1514,7 @@
             </label>
             <label>
               <span>Default port</span>
-              <input name="wolDefaultPort" type="number" min="0" max="65535" value="${escapeHtml(settings.wolDefaultPort || 9)}" />
+              <input name="wolDefaultPort" type="number" min="1" max="65535" value="${escapeHtml(settings.wolDefaultPort || 9)}" />
             </label>
             <label>
               <span>Extra broadcasts</span>
@@ -1603,7 +1606,7 @@
           <div class="metric-row"><strong>Last wake</strong><div>${escapeHtml(device.lastWakeAt ? `${formatDate(device.lastWakeAt)} by ${device.lastWakeBy || '-'}` : 'Never')}</div></div>
         </div>
         ${(device.tags || []).length ? `<div class="chip-row">${device.tags.map(tag => `<span class="chip">${escapeHtml(tag)}</span>`).join('')}</div>` : ''}
-        ${message ? `<p class="muted">${escapeHtml(message)}</p>` : ''}
+        ${message?.warning ? `<div class="notice show">${escapeHtml(message.text)}</div>` : message ? `<p class="muted">${escapeHtml(message.text || message)}</p>` : ''}
         <div class="chip-row">${actions.join('')}</div>
       </article>`;
     }
@@ -1694,6 +1697,11 @@
       return status.open ? `${label} is open` : `${label} still closed`;
     }
 
+    function wakeLogLabel(entry) {
+      if (!entry.ok) return 'Failed';
+      return entry.warning ? 'Likely blocked' : 'Sent';
+    }
+
     function wakeLogMeta(entry) {
       const parts = [formatDate(entry.at)];
       const attempts = describeWakeAttempts(entry.attempts);
@@ -1701,6 +1709,7 @@
       const status = describeWakeStatus(entry.status);
       if (status) parts.push(status);
       if (entry.error) parts.push(entry.error);
+      if (entry.warning) parts.push(entry.warning);
       return parts.join(' - ');
     }
 
@@ -1966,12 +1975,16 @@
         const response = await api(`/api/wol/devices/${encodeURIComponent(deviceId)}/wake`, { method: 'POST' });
         const attemptText = describeWakeAttempts(response.attempts);
         const statusText = describeWakeStatus(response.status);
-        state.wakeMessages.set(deviceId, [attemptText ? `Wake packet sent: ${attemptText}` : 'Wake packet sent', statusText].filter(Boolean).join(' - ') + '.');
+        if (response.warning) {
+          state.wakeMessages.set(deviceId, { warning: true, text: [`Likely blocked: ${response.warning}`, attemptText, statusText].filter(Boolean).join(' - ') });
+        } else {
+          state.wakeMessages.set(deviceId, [attemptText ? `Wake packet sent: ${attemptText}` : 'Wake packet sent', statusText].filter(Boolean).join(' - ') + '.');
+        }
         await refreshDashboard({ quiet: true });
       } catch (error) {
         const attemptText = describeWakeAttempts(error.attempts);
-        const statusText = describeWakeStatus(error.status);
-        state.wakeMessages.set(deviceId, [error.message, attemptText, statusText].filter(Boolean).join(' - '));
+        const statusText = describeWakeStatus(error.data?.status);
+        state.wakeMessages.set(deviceId, { warning: true, text: [error.message, error.data?.warning, attemptText, statusText].filter(Boolean).join(' - ') });
         render();
       }
     }

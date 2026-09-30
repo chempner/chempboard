@@ -109,6 +109,11 @@ function parsePort(value, fallback) {
   return Number.isInteger(port) && port >= 0 && port <= 65535 ? port : fallback;
 }
 
+function parseWakePort(value, fallback = 9) {
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : fallback;
+}
+
 function parseWakeTarget(value) {
   const first = String(value || '').split(/[\n,]/)[0].trim();
   const match = /^([0-9]{1,3}(?:\.[0-9]{1,3}){3})(?::(\d{1,5}))?$/.exec(first);
@@ -484,7 +489,7 @@ function publicSettings() {
     unifiLoginPaths: stringSetting('unifiLoginPaths', 'UNIFI_LOGIN_PATHS', '/api/auth/login,/api/login', 500),
     unifiApiPrefixes: stringSetting('unifiApiPrefixes', 'UNIFI_API_PREFIXES', '/proxy/network,', 500),
     wolDefaultBroadcast: stringSetting('wolDefaultBroadcast', 'WOL_DEFAULT_BROADCAST', '255.255.255.255', 120) || '255.255.255.255',
-    wolDefaultPort: intSetting('wolDefaultPort', 'WOL_DEFAULT_PORT', 9, 0, 65535),
+    wolDefaultPort: parseWakePort(settingValue('wolDefaultPort', 'WOL_DEFAULT_PORT', 9)),
     wolExtraBroadcasts: stringSetting('wolExtraBroadcasts', 'WOL_EXTRA_BROADCASTS', '', 1200),
     wolRepeatCount: intSetting('wolRepeatCount', 'WOL_REPEAT_COUNT', 3, 1, 10),
     wolBindAddress: stringSetting('wolBindAddress', 'WOL_BIND_ADDRESS', '', 120),
@@ -522,7 +527,7 @@ function updateSettings(raw = {}) {
 
   if (raw.haLogbookHours !== undefined) next.haLogbookHours = intSettingFromRaw(raw.haLogbookHours, 24, 1, 168);
   if (raw.unifiInsecure !== undefined) next.unifiInsecure = parseBool(raw.unifiInsecure, true);
-  if (raw.wolDefaultPort !== undefined) next.wolDefaultPort = parsePort(raw.wolDefaultPort, 9);
+  if (raw.wolDefaultPort !== undefined) next.wolDefaultPort = parseWakePort(raw.wolDefaultPort, 9);
   if (raw.wolRepeatCount !== undefined) next.wolRepeatCount = clampInt(raw.wolRepeatCount, 3, 1, 10);
   if (raw.wolBindPort !== undefined) {
     const bindPortText = asText(raw.wolBindPort, 12);
@@ -567,7 +572,7 @@ function macToBuffer(mac) {
 function normalizeDevice(raw = {}, existing = {}, options = {}) {
   const now = new Date().toISOString();
   const defaultBroadcast = parseWakeTarget(stringSetting('wolDefaultBroadcast', 'WOL_DEFAULT_BROADCAST', '255.255.255.255', 120)).host || '255.255.255.255';
-  const defaultPort = intSetting('wolDefaultPort', 'WOL_DEFAULT_PORT', 9, 0, 65535);
+  const defaultPort = parseWakePort(settingValue('wolDefaultPort', 'WOL_DEFAULT_PORT', 9));
   const parsedTarget = parseWakeTarget(raw.broadcast ?? existing.broadcast ?? defaultBroadcast);
   const rawPort = raw.port ?? existing.port;
   const portValue = rawPort === undefined || rawPort === null || rawPort === '' ? (parsedTarget.port ?? undefined) : rawPort;
@@ -588,7 +593,7 @@ function normalizeDevice(raw = {}, existing = {}, options = {}) {
     name,
     mac,
     broadcast: asText(parsedTarget.host, 120) || defaultBroadcast,
-    port: parsePort(portValue, defaultPort),
+    port: parseWakePort(portValue, defaultPort),
     checkHost,
     checkPort,
     description: asText(raw.description ?? existing.description, 280),
@@ -668,6 +673,7 @@ function publicWakeDevice(device) {
     updatedAt: device.updatedAt,
     lastWakeAt: device.lastWakeAt,
     lastWakeBy: device.lastWakeBy,
+    deliveryWarning: wakeDeliveryWarning(device),
   };
 }
 
@@ -748,6 +754,93 @@ function defaultRouteInterface() {
   return '';
 }
 
+function hexToIpv4(hex) {
+  return /^[0-9a-f]{8}$/i.test(hex || '') ? [...Buffer.from(hex, 'hex')].reverse().join('.') : '';
+}
+
+function parseRouteTable(text) {
+  return String(text || '').trim().split(/\r?\n/).slice(1)
+    .map(row => row.trim().split(/\s+/))
+    .filter(columns => columns.length >= 8)
+    .map(columns => ({
+      iface: columns[0],
+      destination: hexToIpv4(columns[1]),
+      gateway: hexToIpv4(columns[2]),
+      flags: parseInt(columns[3], 16) || 0,
+      mask: hexToIpv4(columns[7]),
+    }));
+}
+
+function isDockerBridgeName(name) {
+  return /^(docker\d+|br-[0-9a-f]{12})$/.test(name || '');
+}
+
+function hostLocalAddresses() {
+  const hostProcPath = path.resolve(NAS_PROC_PATH);
+  if (hostProcPath === '/proc') return [];
+  const addresses = new Set();
+  let lastAddress = '';
+  for (const line of readFileSafe(path.join(hostProcPath, '1', 'net', 'fib_trie')).split(/\r?\n/)) {
+    const leaf = /\|--\s+(\d+\.\d+\.\d+\.\d+)/.exec(line);
+    if (leaf) lastAddress = leaf[1];
+    else if (/\/32 host LOCAL/.test(line) && lastAddress) addresses.add(lastAddress);
+  }
+  return [...addresses];
+}
+
+function readWakeRouteTables() {
+  const hostProcPath = path.resolve(NAS_PROC_PATH);
+  return {
+    own: readFileSafe('/proc/net/route').trim(),
+    host: hostProcPath === '/proc' ? '' : readFileSafe(path.join(hostProcPath, '1', 'net', 'route')).trim(),
+  };
+}
+
+function wakeNetworkContext() {
+  // /proc/net/route is this process's network namespace; <host proc>/1/net/route is the NAS host's.
+  // They match when the container shares the host network (network_mode: host). Otherwise only report
+  // a Docker bridge when every address of this container sits on a subnet the host routes via docker0/br-*,
+  // so macvlan/ipvlan containers that are directly on the LAN are not flagged.
+  let tables = readWakeRouteTables();
+  if (tables.own && tables.host && tables.own !== tables.host) tables = readWakeRouteTables();
+  if (!tables.own || !tables.host) return { mode: 'unknown', hostRoutes: [] };
+  const hostRoutes = parseRouteTable(tables.host);
+  if (tables.own === tables.host) return { mode: 'host', hostRoutes };
+
+  const addresses = Object.keys(os.networkInterfaces()).flatMap(name => interfaceDetails(name)).map(row => row.address);
+  const onDockerBridge = addresses.length > 0 && addresses.every(address => hostRoutes.some(route =>
+    route.mask !== '0.0.0.0' && isDockerBridgeName(route.iface) && sameIpv4Subnet(route.destination, route.mask, address)));
+  return { mode: onDockerBridge ? 'docker-bridge' : 'unknown', hostRoutes };
+}
+
+function hostLanRouteFor(network, target) {
+  // A LAN the NAS itself sits on: directly connected, not a Docker bridge, not a reject route,
+  // and the host owns an address in it (so tunnel routes to remote sites don't count).
+  return network.hostRoutes.find(route =>
+    route.mask !== '0.0.0.0' && route.gateway === '0.0.0.0' && route.iface !== '*' && !(route.flags & 0x0200)
+    && !isDockerBridgeName(route.iface)
+    && sameIpv4Subnet(route.destination, route.mask, target)
+    && (!network.hostAddresses.length || network.hostAddresses.some(address => sameIpv4Subnet(route.destination, route.mask, address))));
+}
+
+function wakeTargetLeavesBridge(network, target, sleepingHost) {
+  if (target === '255.255.255.255') return false;
+  if (!isIpv4Address(target)) return true;
+  // Directed broadcasts to the NAS LAN are not forwarded, and unicast to the sleeping machine needs ARP.
+  // Anything else (routed subnets, an awake relay) is NATed out the same way as with host networking.
+  if (isBroadcastTarget(target) || target === sleepingHost) return !hostLanRouteFor(network, target);
+  return true;
+}
+
+function wakeDeliveryWarning(device) {
+  const network = wakeNetworkContext();
+  if (network.mode !== 'docker-bridge') return '';
+  network.hostAddresses = hostLocalAddresses();
+  const sleepingHost = targetHostForL2(device);
+  if (wakeTargetsForDevice(device).some(({ target }) => wakeTargetLeavesBridge(network, target, sleepingHost))) return '';
+  return 'ChempBoard is running on a Docker bridge network instead of the NAS host network, so wake packets will most likely not reach the LAN. Run the container with network_mode: host (see docker-compose.truenas.host-network.yml).';
+}
+
 function interfaceDetails(name) {
   const rows = os.networkInterfaces()[name] || [];
   return rows
@@ -802,6 +895,8 @@ function isLikelyDockerBridgeInterface(plan, device) {
   if (!plan?.details?.length) return false;
   const target = targetHostForL2(device);
   if (target && plan.details.some(row => sameIpv4Subnet(row.address, row.netmask, target))) return false;
+  const network = wakeNetworkContext();
+  if (network.mode !== 'unknown') return network.mode === 'docker-bridge';
   return plan.details.some(row => /^02:42:/i.test(row.mac || '') || /^172\.(1[6-9]|2\d|3[0-1])\./.test(row.address || ''));
 }
 
@@ -921,16 +1016,20 @@ function sendWakePacketToTarget(device, target, mode) {
       }
       const local = socket.address();
       const routeInterface = defaultRouteInterface();
-      socket.send(packet, 0, packet.length, device.port, target, err => {
-        if (err) finish(err);
-        else finish(null, {
-          bytes: packet.length,
-          localAddress: local.address,
-          localPort: local.port,
-          interface: routeInterface,
-          interfaceAddresses: routeInterface ? interfaceSummary(routeInterface) : '',
+      try {
+        socket.send(packet, 0, packet.length, device.port, target, err => {
+          if (err) finish(err);
+          else finish(null, {
+            bytes: packet.length,
+            localAddress: local.address,
+            localPort: local.port,
+            interface: routeInterface,
+            interfaceAddresses: routeInterface ? interfaceSummary(routeInterface) : '',
+          });
         });
-      });
+      } catch (err) {
+        finish(err);
+      }
     });
   });
 }
@@ -1037,7 +1136,8 @@ async function sendWakePacket(device) {
   }
 
   if (!attempts.some(attempt => attempt.ok)) {
-    const err = new Error(attempts[0]?.error || 'No wake packet could be sent');
+    const firstError = attempts.find(attempt => !attempt.skipped && attempt.error) || attempts[0];
+    const err = new Error(firstError?.error || 'No wake packet could be sent');
     err.attempts = attempts;
     throw err;
   }
@@ -3441,6 +3541,7 @@ app.post('/api/wol/devices/:id/wake', requireAuth, async (req, res) => {
 
   try {
     const attempts = await sendWakePacket(device);
+    const warning = wakeDeliveryWarning(device);
     await delay(900);
     const status = await checkWakeDevice(device);
     const updatedAt = new Date().toISOString();
@@ -3452,15 +3553,16 @@ app.post('/api/wol/devices/:id/wake', requireAuth, async (req, res) => {
     };
     writeWakeDevices(devices);
     scheduleBackendRefresh(refreshWakeSnapshot, 250);
-    appendWakeLog({ ...logBase, ok: true, attempts, status });
-    return res.json({ ok: true, attempts, status, device: { ...publicWakeDevice(devices[index]), status } });
+    appendWakeLog({ ...logBase, ok: true, warning, attempts, status });
+    return res.json({ ok: true, warning, attempts, status, device: { ...publicWakeDevice(devices[index]), status } });
   } catch (err) {
     console.error(`[wol] Failed to wake ${device.name}:`, err.message);
     const attempts = Array.isArray(err.attempts) ? err.attempts : [];
+    const warning = wakeDeliveryWarning(device);
     const status = await checkWakeDevice(device);
-    appendWakeLog({ ...logBase, ok: false, error: err.message, attempts, status });
+    appendWakeLog({ ...logBase, ok: false, error: err.message, warning, attempts, status });
     scheduleBackendRefresh(refreshWakeSnapshot, 250);
-    return res.status(502).json({ error: `Could not send wake packet: ${err.message}`, attempts, status });
+    return res.status(502).json({ error: `Could not send wake packet: ${err.message}`, warning, attempts, status });
   }
 });
 

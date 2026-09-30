@@ -70,14 +70,14 @@ Each machine stores:
 
 For GPTWOL-style setups, enter the machine IP, for example `10.13.37.33`. ChempBoard sends a GPTWOL-style broadcast packet to `255.255.255.255:9`, then also tries the saved target, an inferred `/24` directed broadcast such as `10.13.37.255`, and any configured extra broadcasts. If `WOL_L2_MODE=auto` or `on`, ChempBoard can also send a raw Ethernet Wake-on-LAN frame like GPTWOL's L2 mode. The awake check is separate from Wake-on-LAN; leave it blank, or set it to a TCP service that is actually open when the machine is on, such as SSH `22` or RDP `3389`.
 
-Wake-on-LAN from Docker needs host networking to reach the LAN reliably. GPTWOL documents this requirement too. On TrueNAS, prefer `docker-compose.truenas.host-network.yml` for ChempBoard if you want WOL to work.
+Wake-on-LAN needs host networking (`network_mode: host`), just like GPTWOL. On a Docker bridge network, which includes the network TrueNAS creates for a compose app such as `ix-chempboard_default`, none of the packets reach the LAN. The limited broadcast and the L2 frame stay on the bridge, the NAS does not forward directed broadcasts, and unicast to a sleeping machine dies on ARP. The kernel still accepts every send, so it looks like it worked. ChempBoard compares its own routing table with the NAS host's (through the `/proc:/host/proc:ro` mount) and shows a warning on the Wake page, and marks wakes as likely blocked, when it is on a Docker bridge network and none of the wake targets can leave it.
 
-If the wake log says the UDP packets were sent but the machine stays asleep:
+If the machine stays asleep:
 
-1. Prefer `10.13.37.255` as the machine broadcast on a `10.13.37.x/24` network.
-2. Run ChempBoard with `docker-compose.truenas.host-network.yml` so packets leave from the NAS host network instead of Docker bridge networking.
-3. Leave `WOL_L2_MODE=auto`; if the log says L2 was skipped, set `WOL_L2_INTERFACE` to the NAS LAN interface shown by `ip addr`, such as `eno1` or `br0`.
-4. Confirm the target machine is wired Ethernet, not Wi-Fi, and has Wake-on-LAN enabled in BIOS/UEFI and the OS.
+1. Check that ChempBoard really runs with host networking: `docker inspect chempboard --format '{{.HostConfig.NetworkMode}}'` must print `host`, and the startup log must say `running on port <HOST_PORT>`, not `port 80`.
+2. Enter the machine IP, for example `10.13.37.33`, as the target. ChempBoard derives the `/24` broadcast itself, and the IP lets it pick the right interface for the L2 frame.
+3. Leave the L2 packet mode on `auto`; if the log says L2 was skipped, set the L2 interface on the Settings page to the NAS LAN interface shown by `ip addr`, such as `eno1` or `br0`. Once the Settings page has been saved, its Wake-on-LAN values (blank ones too) replace the `WOL_*` environment variables, so change them on the Settings page from then on.
+4. Confirm the target machine is wired Ethernet, not Wi-Fi, and has Wake-on-LAN enabled in BIOS/UEFI (disable ErP/deep sleep) and the OS.
 5. On Windows, disable Fast Startup and enable "Wake on Magic Packet" for the NIC.
 6. If the machine is on another VLAN, configure a directed broadcast or WOL relay on the network side.
 
@@ -101,20 +101,15 @@ Set `JWT_SECRET` to the exact same value used by Auth Manager.
 
 ## TrueNAS
 
-Use `docker-compose.truenas.yml` as the Custom App compose file after the image has been published by GitHub Actions:
-
-```sh
-docker compose -f docker-compose.truenas.yml pull
-docker compose -f docker-compose.truenas.yml up -d
-```
-
-For Wake-on-LAN troubleshooting, use the host-network variant instead:
+Use `docker-compose.truenas.host-network.yml` as the Custom App compose file after the image has been published by GitHub Actions. Host networking is required for Wake-on-LAN:
 
 ```sh
 docker compose -f docker-compose.truenas.host-network.yml pull
 docker compose -f docker-compose.truenas.host-network.yml up -d
 ```
 
-With host networking there is no Docker `ports:` mapping. Set `HOST_PORT=5035` if your proxy points at `http://10.13.37.11:5035`, otherwise the default is `8091`.
+With host networking there is no Docker `ports:` mapping and the app listens on `HOST_PORT` directly. Set `HOST_PORT=5035` if your proxy points at `http://10.13.37.11:5035`, otherwise the default is `8091`. Don't use `80` or `443`; the TrueNAS UI uses them. Service URLs such as `AUTH_SERVICE_URL` should point at the NAS IP, for example `http://10.13.37.11:3100`, not at Docker network names.
+
+`docker-compose.truenas.yml` runs ChempBoard on a Docker bridge network instead. Everything except Wake-on-LAN works there.
 
 The default TrueNAS data path is `/mnt/SSD/Apps/ChempBoard`. Adjust it if your apps dataset lives somewhere else. Make sure Auth Manager/Portal has an app permission named `chempboard`, then grant it to the users who should see this dashboard.
