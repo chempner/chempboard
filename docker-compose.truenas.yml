@@ -8,7 +8,9 @@ services:
     ports:
       - "${HOST_PORT:-8091}:80"
     environment:
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to the shared Auth Manager secret}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?Set JWT_PUBLIC_KEY to the public key printed by the Auth Manager}
+      # Only while old HS256 tokens should still work. Remove afterwards.
+      JWT_SECRET: ${JWT_SECRET:-}
       AUTH_SERVICE_URL: ${AUTH_SERVICE_URL:-http://host.docker.internal:3100}
       AUTH_SERVICE_PUBLIC_URL: ${AUTH_SERVICE_PUBLIC_URL:-https://auth.example.com}
       APP_NAME: chempboard

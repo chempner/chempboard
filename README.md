@@ -10,7 +10,8 @@ Required environment:
 
 | Variable | Purpose |
 | --- | --- |
-| `JWT_SECRET` | Same shared secret used by Auth Manager |
+| `JWT_PUBLIC_KEY` | Public key Auth Manager prints at startup |
+| `JWT_SECRET` | Optional: old shared secret, only while old HS256 logins should still work |
 | `AUTH_SERVICE_URL` | Server-to-server Auth Manager URL |
 | `AUTH_SERVICE_PUBLIC_URL` | Browser-facing Auth Manager URL for password-change redirects |
 | `APP_NAME` | Defaults to `chempboard` |
@@ -97,7 +98,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Set `JWT_SECRET` to the exact same value used by Auth Manager.
+Set `JWT_PUBLIC_KEY` to the public key Auth Manager prints at startup.
 
 ## TrueNAS
 

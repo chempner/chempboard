@@ -1,6 +1,5 @@
 const express = require('express');
 const cookieParser = require('cookie-parser');
-const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -11,6 +10,7 @@ const net = require('net');
 const os = require('os');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { createTokenVerifier } = require('./auth-tokens');
 
 const execFileAsync = promisify(execFile);
 const app = express();
@@ -21,7 +21,7 @@ const APP_LABEL = process.env.APP_LABEL || 'ChempBoard';
 const AUTH_SERVICE_URL = cleanBaseUrl(process.env.AUTH_SERVICE_URL || 'http://auth-service:3100');
 const AUTH_SERVICE_PUBLIC_URL = cleanBaseUrl(process.env.AUTH_SERVICE_PUBLIC_URL || AUTH_SERVICE_URL);
 const AUTH_DISABLED = parseBool(process.env.AUTH_DISABLED);
-const JWT_SECRET = process.env.JWT_SECRET || '';
+const tokenVerifier = createTokenVerifier();
 const SESSION_MAX_AGE_MS = Number(process.env.SESSION_MAX_AGE_DAYS || 30) * 24 * 60 * 60 * 1000;
 const AUTH_COOKIE_NAME = process.env.AUTH_COOKIE_NAME || `${APP_NAME}_auth_token`;
 const LEGACY_AUTH_COOKIE_NAME = 'auth_token';
@@ -83,9 +83,7 @@ const CHEMPNER_TRAEFIK_STATUS_SITES = [
   { name: 'Youth Timeline', url: 'https://youthtimeline.chempner.ch', group: 'Community', kind: 'timeline', tags: ['traefik'] },
 ];
 
-if (!AUTH_DISABLED && !JWT_SECRET) {
-  console.warn('[auth] WARNING: JWT_SECRET is not set. Shared auth will reject all tokens.');
-}
+if (!AUTH_DISABLED) tokenVerifier.logStatus();
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -208,12 +206,7 @@ function clearAuthCookies(res, req) {
 
 function verifyLocalToken(token) {
   if (AUTH_DISABLED) return devUser();
-  if (!token || !JWT_SECRET) return null;
-  try {
-    return jwt.verify(token, JWT_SECRET);
-  } catch {
-    return null;
-  }
+  return tokenVerifier.verify(token);
 }
 
 function tokenClaimsAppAccess(payload) {
